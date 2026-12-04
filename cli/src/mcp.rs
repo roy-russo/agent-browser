@@ -809,7 +809,7 @@ fn tools_for_config(config: &McpConfig) -> Vec<Value> {
         })
         .map(|mut tool| {
             if config.pins_session() {
-                gboy::strip_pinned_arguments(&mut tool);
+                gboy::restrict_schema(&mut tool);
             }
             tool
         })
@@ -2530,7 +2530,7 @@ fn call_tool(params: Option<&Value>, config: &McpConfig) -> Result<Value, Protoc
         .ok_or_else(|| ProtocolError::invalid_params("tools/call params.name must be a string"))?;
     let arguments = params.get("arguments").unwrap_or(&Value::Null);
 
-    let Some(tool_def) = find_tool(name) else {
+    let Some(mut tool_def) = find_tool(name) else {
         return Err(ProtocolError::invalid_params(format!(
             "Unknown tool: {}",
             name
@@ -2547,6 +2547,7 @@ fn call_tool(params: Option<&Value>, config: &McpConfig) -> Result<Value, Protoc
 
     if config.pins_session() {
         gboy::reject_pinned_arguments(arguments)?;
+        gboy::restrict_schema(&mut tool_def);
     }
     reject_unknown_arguments(name, &tool_def, arguments)?;
     reject_invalid_enum_values(&tool_def, arguments)?;

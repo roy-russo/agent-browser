@@ -261,6 +261,23 @@ async fn invoke_plugin_process(
         .and_then(|v| v.as_bool())
         .unwrap_or(false)
     {
+        // Keep arbitrary provider error text redacted. Only these local app statuses are public.
+        if plugin.name == "gboy" && payload["type"] == "browser.launch" {
+            match response["code"].as_str() {
+                Some("gboy_opening") => {
+                    return Err(
+                        "The gboy app is closed: opening it now. Try again in 2 seconds.".into(),
+                    )
+                }
+                Some("gboy_open_failed") => {
+                    return Err(
+                        "Could not open gboy. Start gboy in your desktop session and try again."
+                            .into(),
+                    )
+                }
+                _ => {}
+            }
+        }
         if expose_plugin_error {
             let error = response
                 .get("error")

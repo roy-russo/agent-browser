@@ -50,12 +50,16 @@ const PINNED_ARGUMENTS: &[&str] = &["session", "namespace"];
 /// The same choice made through `extraArgs`.
 const PINNED_FLAGS: &[&str] = &["--session", "--namespace"];
 
-/// Removes the pinned arguments from a tool definition's input schema.
-pub(super) fn strip_pinned_arguments(tool: &mut Value) {
+/// Restrict the schema used for both listing and validating calls.
+pub(super) fn restrict_schema(tool: &mut Value) {
+    let close = tool["name"] == TOOL_CLOSE;
     if let Some(props) = tool
         .pointer_mut("/inputSchema/properties")
         .and_then(Value::as_object_mut)
     {
+        if close {
+            props.remove("all");
+        }
         for key in PINNED_ARGUMENTS {
             props.remove(*key);
         }
@@ -146,6 +150,25 @@ mod tests {
         assert!(core
             .iter()
             .all(|tool| tool["inputSchema"]["properties"]["session"].is_object()));
+    }
+
+    #[test]
+    fn close_is_limited_to_the_current_pane() {
+        let close = tools_for_config(&gboy())
+            .into_iter()
+            .find(|t| t["name"] == TOOL_CLOSE)
+            .unwrap();
+        assert!(close.pointer("/inputSchema/properties/all").is_none());
+        assert!(find_tool(TOOL_CLOSE)
+            .unwrap()
+            .pointer("/inputSchema/properties/all")
+            .is_some());
+        let err = call_tool(
+            Some(&json!({ "name": TOOL_CLOSE, "arguments": { "all": true } })),
+            &gboy(),
+        )
+        .unwrap_err();
+        assert!(err.message.contains("all"));
     }
 
     #[test]
