@@ -21,6 +21,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod gboy;
+
 const PROTOCOL_VERSION: &str = "2025-11-25";
 const SUPPORTED_PROTOCOL_VERSIONS: &[&str] =
     &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
@@ -235,6 +237,7 @@ enum ToolProfile {
     React,
     Mobile,
     Webmcp,
+    Gboy,
     All,
 }
 
@@ -249,6 +252,7 @@ impl ToolProfile {
             "react" | "web" => Some(Self::React),
             "mobile" | "ios" => Some(Self::Mobile),
             "webmcp" => Some(Self::Webmcp),
+            "gboy" => Some(Self::Gboy),
             "all" | "full" => Some(Self::All),
             _ => None,
         }
@@ -264,6 +268,7 @@ impl ToolProfile {
             Self::React => "react",
             Self::Mobile => "mobile",
             Self::Webmcp => "webmcp",
+            Self::Gboy => "gboy",
             Self::All => "all",
         }
     }
@@ -278,6 +283,7 @@ impl ToolProfile {
             Self::React => "React tree inspection, render recording, Suspense inspection, Web Vitals, SPA pushstate, and init-script removal.",
             Self::Mobile => "Viewport/device/geolocation/media emulation plus touch, swipe, and lower-level mouse tools.",
             Self::Webmcp => "Experimental page-provided WebMCP discovery, invocation, detached results, and cancellation.",
+            Self::Gboy => gboy::GBOY_PROFILE_DESCRIPTION,
             Self::All => "Every MCP tool, including the full typed CLI parity surface.",
         }
     }
@@ -292,6 +298,7 @@ impl ToolProfile {
             Self::React => REACT_PROFILE_TOOLS,
             Self::Mobile => MOBILE_PROFILE_TOOLS,
             Self::Webmcp => WEBMCP_PROFILE_TOOLS,
+            Self::Gboy => gboy::GBOY_PROFILE_TOOLS,
             Self::All => &[],
         }
     }
@@ -331,6 +338,11 @@ impl McpConfig {
             Some(enabled_tools) => enabled_tools.contains(name),
             None => true,
         }
+    }
+
+    /// gboy: the session is the agent's pane, so calls may not choose one.
+    fn pins_session(&self) -> bool {
+        self.profiles.contains(&ToolProfile::Gboy)
     }
 
     fn profile_names(&self) -> Vec<&'static str> {
@@ -777,11 +789,13 @@ fn initialize_result(params: Option<&Value>, config: &McpConfig) -> Value {
             "title": "agent-browser",
             "version": env!("CARGO_PKG_VERSION")
         },
-        "instructions": format!(
+        "instructions": if config.pins_session() {
+            gboy::instructions(&config.profile_names())
+        } else { format!(
             "Use the typed agent_browser_* tools to control a browser. Active MCP tools profile(s): {}. Prefer agent_browser_snapshot after navigation to obtain stable element refs before clicking or typing. When a navigation result lists saved flows that match the task, call agent_browser_flow_run instead of driving the page. Use agent_browser_tools_profiles to see available startup profiles. {}",
             config.profile_names().join(", "),
             SHARED_ARGUMENTS_INSTRUCTIONS
-        )
+        ) }
     })
 }
 
@@ -792,6 +806,12 @@ fn tools_for_config(config: &McpConfig) -> Vec<Value> {
             tool.get("name")
                 .and_then(|name| name.as_str())
                 .is_some_and(|name| config.allows(name))
+        })
+        .map(|mut tool| {
+            if config.pins_session() {
+                gboy::strip_pinned_arguments(&mut tool);
+            }
+            tool
         })
         .collect()
 }
@@ -806,6 +826,7 @@ fn tool_profile_names() -> Vec<&'static str> {
         ToolProfile::React,
         ToolProfile::Mobile,
         ToolProfile::Webmcp,
+        ToolProfile::Gboy,
         ToolProfile::All,
     ]
     .iter()
@@ -823,6 +844,7 @@ fn tool_profile_summaries() -> Vec<Value> {
         ToolProfile::React,
         ToolProfile::Mobile,
         ToolProfile::Webmcp,
+        ToolProfile::Gboy,
         ToolProfile::All,
     ]
     .iter()
@@ -2523,6 +2545,9 @@ fn call_tool(params: Option<&Value>, config: &McpConfig) -> Result<Value, Protoc
         )));
     }
 
+    if config.pins_session() {
+        gboy::reject_pinned_arguments(arguments)?;
+    }
     reject_unknown_arguments(name, &tool_def, arguments)?;
     reject_invalid_enum_values(&tool_def, arguments)?;
 
