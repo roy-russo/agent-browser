@@ -5,6 +5,10 @@
 //! share, or take, another agent's pane. The `gboy` tools profile therefore fixes the session to the one the
 //! server was started with, and lists only tools that work in a pane the user can see.
 //!
+//! The profile also lists gboy's own tools. The server knows none of them: it asks gboy's provider plugin which
+//! tools gboy declares and passes each call to it, with the session's name. The tools themselves are JavaScript
+//! in gboy, so a new tool needs no change here.
+//!
 //! Everything gboy adds is in this file, so a rebase onto upstream touches only the few lines of `mcp.rs`
 //! that call into it.
 
@@ -98,6 +102,168 @@ pub(super) fn instructions(profile_names: &[&'static str]) -> String {
         "Use the typed agent_browser_* tools to drive your own pane in gboy, a browser the user is watching. Active MCP tools profile(s): {}. You have one pane and one page; the session is fixed, so tools take no session argument. Prefer agent_browser_snapshot after navigation to obtain stable element refs before clicking or typing. agent_browser_open can return before the page has loaded: follow it with agent_browser_wait_for_load. Waiting tools accept timeoutMs (positive integer, maximum milliseconds to wait for the tool call).",
         profile_names.join(", ")
     )
+}
+
+// ---------------------------------------------------------------- gboy's own tools
+
+/// The plugin that answers for gboy: the provider named by AGENT_BROWSER_PROVIDER, from AGENT_BROWSER_PLUGINS.
+const PROVIDER_ENV: &str = "AGENT_BROWSER_PROVIDER";
+const PLUGINS_ENV: &str = "AGENT_BROWSER_PLUGINS";
+const SESSION_ENV: &str = "AGENT_BROWSER_SESSION";
+/// Asking which tools gboy has reads files only.
+const LIST_TIMEOUT_MS: u64 = 10_000;
+/// A tool may read several pages at a human pace.
+const CALL_TIMEOUT_MS: u64 = 10 * 60 * 1000;
+
+/// The tools gboy declared, kept once a list came back.
+static OWN_TOOLS: Mutex<Option<Vec<Value>>> = Mutex::new(None);
+
+struct Plugin {
+    command: String,
+    args: Vec<String>,
+}
+
+/// The entry named `provider` in an AGENT_BROWSER_PLUGINS value.
+fn plugin_from(plugins: &str, provider: &str) -> Option<Plugin> {
+    let list: Value = serde_json::from_str(plugins).ok()?;
+    let entry = list
+        .as_array()?
+        .iter()
+        .find(|p| p.get("name").and_then(Value::as_str) == Some(provider))?;
+    Some(Plugin {
+        command: entry.get("command")?.as_str()?.to_string(),
+        args: entry
+            .get("args")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect())
+            .unwrap_or_default(),
+    })
+}
+
+fn gboy_plugin() -> Option<Plugin> {
+    let provider = env::var(PROVIDER_ENV).ok()?;
+    plugin_from(&env::var(PLUGINS_ENV).ok()?, &provider)
+}
+
+/// One message to the plugin and its `data`, in agent-browser's plugin protocol (one JSON in, one JSON out).
+fn ask(plugin: &Plugin, request_type: &str, request: Value, timeout_ms: u64) -> Result<Value, String> {
+    let message = json!({
+        "protocol": crate::plugins::PROTOCOL_VERSION,
+        "type": request_type,
+        "capability": crate::plugins::CAPABILITY_COMMAND_RUN,
+        "request": request,
+    });
+    let mut command = Command::new(&plugin.command);
+    command.args(&plugin.args);
+    let run = run_command(command, Some(message.to_string()), timeout_ms)?;
+    let answer: Value = serde_json::from_str(run.stdout.trim())
+        .map_err(|_| format!("gboy's plugin gave no answer it could read: {}", run.stdout.trim()))?;
+    if answer.get("success").and_then(Value::as_bool) != Some(true) {
+        return Err(answer
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("gboy's plugin failed")
+            .to_string());
+    }
+    Ok(answer.get("data").cloned().unwrap_or(Value::Null))
+}
+
+/// The declarations gboy gave, shaped as MCP tools. A name that is one of agent-browser's own is left out, so
+/// gboy can never take an upstream tool's place.
+fn declared_tools(data: &Value) -> Vec<Value> {
+    data.get("tools")
+        .and_then(Value::as_array)
+        .map(|list| {
+            list.iter()
+                .filter_map(|t| {
+                    let name = t.get("name")?.as_str()?;
+                    if name.starts_with("agent_browser_") || find_tool(name).is_some() {
+                        return None;
+                    }
+                    Some(json!({
+                        "name": name,
+                        "title": t.get("title").cloned().unwrap_or_else(|| json!(name)),
+                        "description": t.get("description").cloned().unwrap_or_else(|| json!("")),
+                        "inputSchema": t.get("inputSchema").cloned().unwrap_or_else(|| json!({ "type": "object", "properties": {} })),
+                        "annotations": t.get("annotations").cloned().unwrap_or_else(|| json!({ "readOnlyHint": false, "openWorldHint": true })),
+                    }))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// gboy's own tools, asked of its plugin the first time and kept. Without the plugin, or when it cannot answer,
+/// the list is empty and is asked again next time.
+pub(super) fn own_tools() -> Vec<Value> {
+    if let Some(kept) = OWN_TOOLS.lock().ok().and_then(|k| k.clone()) {
+        return kept;
+    }
+    let Some(plugin) = gboy_plugin() else {
+        return Vec::new();
+    };
+    match ask(&plugin, "tools", json!({}), LIST_TIMEOUT_MS) {
+        Ok(data) => {
+            let tools = declared_tools(&data);
+            if let Ok(mut kept) = OWN_TOOLS.lock() {
+                *kept = Some(tools.clone());
+            }
+            tools
+        }
+        Err(_) => Vec::new(),
+    }
+}
+
+/// The tool's own arguments, without the shared ones every tool accepts.
+fn own_arguments(arguments: &Value) -> Value {
+    let own = arguments
+        .as_object()
+        .map(|args| {
+            args.iter()
+                .filter(|(key, _)| !SHARED_ARGUMENTS.contains(&key.as_str()))
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    Value::Object(own)
+}
+
+fn text_result(text: String, is_error: bool) -> Value {
+    json!({ "content": [{ "type": "text", "text": text }], "isError": is_error })
+}
+
+/// Runs one of gboy's own tools, or answers `None` for a name gboy did not declare.
+pub(super) fn call_own_tool(name: &str, arguments: &Value) -> Option<Result<Value, ProtocolError>> {
+    let definition = own_tools().into_iter().find(|t| t["name"] == name)?;
+    Some(call_declared(name, &definition, arguments))
+}
+
+fn call_declared(name: &str, definition: &Value, arguments: &Value) -> Result<Value, ProtocolError> {
+    reject_pinned_arguments(arguments)?;
+    reject_unknown_arguments(name, definition, arguments)?;
+    reject_invalid_enum_values(definition, arguments)?;
+    let Some(plugin) = gboy_plugin() else {
+        return Ok(text_result(format!("{name} needs gboy's plugin, which gboy's agent-browser/mcp.sh sets up."), true));
+    };
+    // gboy's tools work in the session's pane: make sure it has one, as any other tool would.
+    let pane = run_cli(&["get".to_string(), "url".to_string()], None, 60_000)
+        .map(tool_result_from_run)
+        .map_err(|e| ProtocolError::invalid_params(e))?;
+    if pane["isError"] == true {
+        return Ok(pane);
+    }
+    let request = json!({
+        "session": env::var(SESSION_ENV).unwrap_or_else(|_| "default".to_string()),
+        "name": name,
+        "arguments": own_arguments(arguments),
+    });
+    Ok(match ask(&plugin, "tool", request, CALL_TIMEOUT_MS) {
+        Ok(data) => text_result(
+            data.get("text").and_then(Value::as_str).map(String::from).unwrap_or_else(|| data.to_string()),
+            false,
+        ),
+        Err(error) => text_result(format!("Error: {error}"), true),
+    })
 }
 
 #[cfg(test)]
@@ -200,6 +366,55 @@ mod tests {
         let argv = RECORDED_ARGV.with(|r| r.borrow_mut().take().unwrap_or_default());
         assert_eq!(argv.len(), 1);
         assert!(!argv[0].iter().any(|arg| arg == "--session"));
+    }
+
+    fn fake_plugin(answer: &str) -> Plugin {
+        Plugin {
+            command: "sh".to_string(),
+            args: vec!["-c".to_string(), format!("cat >/dev/null; printf '%s' '{answer}'")],
+        }
+    }
+
+    #[test]
+    fn the_plugin_is_found_by_the_provider_name() {
+        let plugins = r#"[{"name":"other","command":"x"},{"name":"gboy","command":"node","args":["/p/gboy-provider.mjs"]}]"#;
+        let plugin = plugin_from(plugins, "gboy").unwrap();
+        assert_eq!(plugin.command, "node");
+        assert_eq!(plugin.args, vec!["/p/gboy-provider.mjs"]);
+        assert!(plugin_from(plugins, "none").is_none());
+        assert!(plugin_from("not json", "gboy").is_none());
+    }
+
+    #[test]
+    fn declared_tools_are_listed_and_cannot_take_an_upstream_name() {
+        let plugin = fake_plugin(r#"{"protocol":"agent-browser.plugin.v1","success":true,"data":{"tools":[{"name":"picture_ask","description":"d","inputSchema":{"type":"object","properties":{"question":{"type":"string"}},"required":["question"]}},{"name":"agent_browser_click"},{"name":"agent_browser_mine"}]}}"#);
+        let tools = declared_tools(&ask(&plugin, "tools", json!({}), 5_000).unwrap());
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0]["name"], "picture_ask");
+        assert_eq!(tools[0]["inputSchema"]["required"], json!(["question"]));
+    }
+
+    #[test]
+    fn a_plugin_failure_is_its_message() {
+        let plugin = fake_plugin(r#"{"protocol":"agent-browser.plugin.v1","success":false,"error":"gboy is closed"}"#);
+        assert_eq!(ask(&plugin, "tool", json!({}), 5_000).unwrap_err(), "gboy is closed");
+        let plugin = fake_plugin("nonsense");
+        assert!(ask(&plugin, "tool", json!({}), 5_000).unwrap_err().contains("nonsense"));
+    }
+
+    #[test]
+    fn a_declared_tool_checks_its_arguments() {
+        let definition = json!({ "name": "t", "inputSchema": { "type": "object", "properties": { "query": { "type": "string" }, "via": { "type": "string", "enum": ["fetch", "tab"] } } } });
+        let err = call_declared("t", &definition, &json!({ "colour": "red" })).unwrap_err();
+        assert!(err.message.contains("colour"), "{}", err.message);
+        let err = call_declared("t", &definition, &json!({ "session": "other" })).unwrap_err();
+        assert!(err.message.contains("session is fixed"), "{}", err.message);
+        let err = call_declared("t", &definition, &json!({ "via": "post" })).unwrap_err();
+        assert!(err.message.contains("via"), "{}", err.message);
+        assert_eq!(
+            own_arguments(&json!({ "query": "x", "timeoutMs": 5, "page": 2 })),
+            json!({ "query": "x", "page": 2 })
+        );
     }
 
     #[test]

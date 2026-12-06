@@ -813,6 +813,7 @@ fn tools_for_config(config: &McpConfig) -> Vec<Value> {
             }
             tool
         })
+        .chain(if config.pins_session() { gboy::own_tools() } else { Vec::new() })
         .collect()
 }
 
@@ -2529,6 +2530,12 @@ fn call_tool(params: Option<&Value>, config: &McpConfig) -> Result<Value, Protoc
         .and_then(|v| v.as_str())
         .ok_or_else(|| ProtocolError::invalid_params("tools/call params.name must be a string"))?;
     let arguments = params.get("arguments").unwrap_or(&Value::Null);
+
+    if config.pins_session() {
+        if let Some(result) = gboy::call_own_tool(name, arguments) {
+            return result;
+        }
+    }
 
     let Some(mut tool_def) = find_tool(name) else {
         return Err(ProtocolError::invalid_params(format!(
