@@ -99,7 +99,7 @@ pub(super) fn reject_pinned_arguments(arguments: &Value) -> Result<(), ProtocolE
 /// What the server tells a client at `initialize` when the session is fixed.
 pub(super) fn instructions(profile_names: &[&'static str]) -> String {
     format!(
-        "Use the typed agent_browser_* tools to drive your own pane in gboy, a browser the user is watching. Active MCP tools profile(s): {}. You have one pane and one page; the session is fixed, so tools take no session argument. Prefer agent_browser_snapshot after navigation to obtain stable element refs before clicking or typing. agent_browser_open can return before the page has loaded: follow it with agent_browser_wait_for_load. Waiting tools accept timeoutMs (positive integer, maximum milliseconds to wait for the tool call).",
+        "Your browser window in gboy: this is a browser made for agents, and this window is dedicated to you (no more windows can be opened). It is signed in to Roy's real accounts so that you can work with real data: prices, what is in the basket, delivery times and so on.\nWorking rules:\n- There are no special restrictions other than using your judgment.\n- Adding to the basket is allowed only if it is part of the instructions you were given.\n- If a CAPTCHA or a sign-in request appears, stop and report, with a full summary of everything done so far.\n\nUse the typed agent_browser_* tools to drive your own pane (this window) in gboy, a browser the user is watching. Active MCP tools profile(s): {}. You have one pane and one page; the session is fixed, so tools take no session argument. Prefer agent_browser_snapshot after navigation to obtain stable element refs before clicking or typing. agent_browser_open can return before the page has loaded: follow it with agent_browser_wait_for_load. Waiting tools accept timeoutMs (positive integer, maximum milliseconds to wait for the tool call).",
         profile_names.join(", ")
     )
 }
@@ -422,6 +422,8 @@ mod tests {
         let result = initialize_result(None, &gboy());
         let text = result["instructions"].as_str().unwrap();
         assert!(text.contains("the session is fixed"));
+        assert!(text.contains("signed in to Roy's real accounts"));
+        assert!(text.contains("stop and report"));
         assert!(!text.contains("isolated browser session name"));
         assert!(!text.contains("agent_browser_flow_run"));
         assert!(!text.contains("agent_browser_tools_profiles"));
