@@ -1100,7 +1100,7 @@ fn tools() -> Vec<Value> {
             json!({
                 "path": { "type": "string", "description": "Optional output path." },
                 "selector": { "type": "string", "description": "Optional @ref or CSS selector to capture." },
-                "fullPage": { "type": "boolean", "default": false },
+                "fullPage": { "type": "boolean", "default": false, "description": "Capture the whole page in one picture. A page too long for one picture at full sharpness (16,384 device px) comes out whole at lower sharpness, and the answer gives fullPageScale; for detail, capture an element with selector." },
                 "annotate": { "type": "boolean", "default": false, "description": "Number visible elements in the screenshot. A failed annotated screenshot keeps the previous refs." },
                 "format": { "type": "string", "enum": ["png", "jpeg"], "description": "Screenshot format." },
                 "quality": { "type": "integer", "minimum": 0, "maximum": 100, "description": "JPEG quality." },

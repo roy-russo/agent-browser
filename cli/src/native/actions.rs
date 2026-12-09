@@ -9066,6 +9066,7 @@ async fn handle_screenshot(cmd: &Value, state: &mut DaemonState) -> Result<Value
             screenshot::ScreenshotResult {
                 base64: wb.screenshot().await?,
                 annotations: Vec::new(),
+                full_page_scale: None,
             },
             None,
         )
@@ -9117,6 +9118,13 @@ async fn handle_screenshot(cmd: &Value, state: &mut DaemonState) -> Result<Value
     if !result.annotations.is_empty() {
         response["annotations"] = serde_json::to_value(&result.annotations)
             .map_err(|e| format!("Failed to serialize annotations: {}", e))?;
+    }
+    if let Some(scale) = result.full_page_scale.filter(|s| *s < 1.0) {
+        response["fullPageScale"] = json!(scale);
+        response["fullPageNote"] = json!(format!(
+            "The page is too long for one picture at full sharpness, so the whole page was captured at {:.0}% of it. For detail, take a screenshot of an element with selector.",
+            scale * 100.0
+        ));
     }
     if let Some(refs) = staged_refs {
         state.ref_map = refs;

@@ -49,6 +49,9 @@ pub struct ScreenshotAnnotation {
 pub struct ScreenshotResult {
     pub base64: String,
     pub annotations: Vec<ScreenshotAnnotation>,
+    /// For a full-page capture: the part of full sharpness it was taken at
+    /// (1.0 when the whole page fits one picture at the page's own pixels).
+    pub full_page_scale: Option<f64>,
 }
 
 #[derive(Debug, Clone)]
@@ -176,7 +179,7 @@ pub async fn take_screenshot(
         let _ = remove_annotation_overlay(client, session_id).await;
     }
 
-    let (mut base64, capture_clip) = capture?;
+    let (mut base64, capture_clip, full_page_scale) = capture?;
     let annotations = if options.annotate {
         let scroll = if options.full_page {
             Some(get_scroll_offsets(client, session_id).await?)
@@ -210,6 +213,7 @@ pub async fn take_screenshot(
     Ok(ScreenshotResult {
         base64,
         annotations,
+        full_page_scale,
     })
 }
 
@@ -219,7 +223,7 @@ async fn capture_screenshot_base64(
     ref_map: &RefMap,
     options: &ScreenshotOptions,
     iframe_sessions: &HashMap<String, String>,
-) -> Result<(String, Option<(f64, f64, f64)>), String> {
+) -> Result<(String, Option<(f64, f64, f64)>, Option<f64>), String> {
     let mut params = CaptureScreenshotParams {
         format: Some(options.format.clone()),
         quality: if options.format == "jpeg" {
@@ -232,18 +236,30 @@ async fn capture_screenshot_base64(
         capture_beyond_viewport: capture_beyond_viewport(options),
     };
 
+    let mut full_page_scale = None;
+    // The clip's size, in the page's CSS pixels, and the scale it was captured at.
+    let mut clip_css = None;
+
     if options.full_page {
         let metrics: Value = client
             .send_command_no_params("Page.getLayoutMetrics", Some(session_id))
             .await?;
 
         if let Some((width, height)) = full_page_clip_size(&metrics) {
+            // Under page zoom (Electron's setZoomFactor, or Chrome's own zoom) the
+            // clip is in unzoomed pixels while cssContentSize is in the page's CSS
+            // pixels, so the clip is the content size times the zoom.
+            let zoom = page_zoom(&metrics);
+            let dpr = device_pixel_ratio(client, session_id).await;
+            let scale = full_page_fit_scale(width, height, dpr);
+            full_page_scale = Some(scale);
+            clip_css = Some((width, height, scale));
             params.clip = Some(Viewport {
                 x: 0.0,
                 y: 0.0,
-                width,
-                height,
-                scale: 1.0,
+                width: width * zoom,
+                height: height * zoom,
+                scale,
             });
         }
     } else if let Some(ref selector) = options.selector {
@@ -261,12 +277,57 @@ async fn capture_screenshot_base64(
         }
     }
 
-    let clip = params.clip.as_ref().map(|c| (c.width, c.height, c.scale));
+    let clip = clip_css.or_else(|| params.clip.as_ref().map(|c| (c.width, c.height, c.scale)));
     let result: CaptureScreenshotResult = client
         .send_command_typed("Page.captureScreenshot", &params, Some(session_id))
         .await?;
 
-    Ok((result.data, clip))
+    Ok((result.data, clip, full_page_scale))
+}
+
+/// The tallest (or widest) picture Chromium draws in one capture, in device
+/// pixels. Past it the rest of the picture repeats the page from the top.
+const MAX_CAPTURE_PIXELS: f64 = 16_384.0;
+
+/// The scale for a full-page capture: 1.0 when the page fits one picture at
+/// its own device pixels, otherwise the largest scale under which it fits, so
+/// the picture holds the whole page, at lower sharpness.
+fn full_page_fit_scale(css_width: f64, css_height: f64, dpr: f64) -> f64 {
+    let longest = css_width.max(css_height) * dpr;
+    if !longest.is_finite() || longest <= MAX_CAPTURE_PIXELS {
+        return 1.0;
+    }
+    // Rounded down, so the picture stays under the limit.
+    ((MAX_CAPTURE_PIXELS - 1.0) / longest * 10_000.0).floor() / 10_000.0
+}
+
+/// The page zoom from Page.getLayoutMetrics (cssVisualViewport.zoom), 1.0 when absent.
+fn page_zoom(metrics: &Value) -> f64 {
+    metrics
+        .get("cssVisualViewport")
+        .and_then(|v| v.get("zoom"))
+        .and_then(Value::as_f64)
+        .filter(|z| z.is_finite() && *z > 0.0)
+        .unwrap_or(1.0)
+}
+
+async fn device_pixel_ratio(client: &CdpClient, session_id: &str) -> f64 {
+    let eval: Result<EvaluateResult, _> = client
+        .send_command_typed(
+            "Runtime.evaluate",
+            &EvaluateParams {
+                expression: "window.devicePixelRatio || 1".to_string(),
+                return_by_value: Some(true),
+                await_promise: Some(false),
+            },
+            Some(session_id),
+        )
+        .await;
+    eval.ok()
+        .and_then(|r| r.result.value)
+        .and_then(|v| v.as_f64())
+        .filter(|d| d.is_finite() && *d > 0.0)
+        .unwrap_or(1.0)
 }
 
 fn capture_beyond_viewport(options: &ScreenshotOptions) -> Option<bool> {
@@ -1400,6 +1461,27 @@ mod tests {
         });
 
         assert_eq!(full_page_clip_size(&metrics), Some((1280.0, 2500.0)));
+    }
+
+    #[test]
+    fn full_page_fit_scale_keeps_pages_that_fit() {
+        assert_eq!(full_page_fit_scale(1280.0, 8000.0, 2.0), 1.0);
+        assert_eq!(full_page_fit_scale(1280.0, 16_000.0, 1.0), 1.0);
+    }
+
+    #[test]
+    fn full_page_fit_scale_shrinks_long_pages_under_the_limit() {
+        let scale = full_page_fit_scale(1280.0, 12_000.0, 2.0);
+        assert!(scale < 1.0);
+        assert!(12_000.0 * 2.0 * scale < MAX_CAPTURE_PIXELS);
+        assert!(12_000.0 * 2.0 * scale > MAX_CAPTURE_PIXELS - 5.0);
+    }
+
+    #[test]
+    fn page_zoom_reads_the_visual_viewport() {
+        let zoomed = serde_json::json!({ "cssVisualViewport": { "zoom": 0.5, "scale": 1 } });
+        assert_eq!(page_zoom(&zoomed), 0.5);
+        assert_eq!(page_zoom(&serde_json::json!({})), 1.0);
     }
 
     #[test]
